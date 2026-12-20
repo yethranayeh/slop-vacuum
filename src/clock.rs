@@ -1,11 +1,14 @@
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char};
 use std::io;
 
-const TIMESTAMP_FORMAT: &std::ffi::CStr = c"%Y%m%d-%H%M%S";
+/// For example 20261220-113000
+pub const COMPACT: &CStr = c"%Y%m%d-%H%M%S";
+/// For example 2026-12-20T11:30:00+0100
+pub const ISO_8601: &CStr = c"%Y-%m-%dT%H:%M:%S%z";
 const TIMESTAMP_BUFFER_LEN: usize = 32;
 
-/// Current local time formatted as YYYYMMDD-HHMMSS
-pub fn local_timestamp() -> io::Result<String> {
+/// Current local time in one of the formats above
+pub fn local_time(format: &CStr) -> io::Result<String> {
     // SAFETY: every pointer passed below refers to a live local value, and
     //  `localtime_r` and `strftime` only write inside the buffers they are given.
     unsafe {
@@ -18,7 +21,7 @@ pub fn local_timestamp() -> io::Result<String> {
         let written = libc::strftime(
             buffer.as_mut_ptr().cast::<c_char>(),
             buffer.len(),
-            TIMESTAMP_FORMAT.as_ptr(),
+            format.as_ptr(),
             &parts,
         );
         if written == 0 {

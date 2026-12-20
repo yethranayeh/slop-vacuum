@@ -5,8 +5,11 @@ use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+use crate::agents::{self, Agent};
 use crate::clock;
+use crate::manifest::{self, Entry, Kind};
 use crate::rename::rename_no_replace;
+use crate::size;
 
 const PICKUP_ENV: &str = "SLOPVAC_PICKUP";
 const HOME_ENV: &str = "HOME";
@@ -31,22 +34,10 @@ fn file_id(metadata: &Metadata) -> FileId {
 /// Checked inputs that are ready to move. Making a plan changes nothing on disk.
 pub struct Plan {
     pub notes: Vec<String>,
+    /// One entry per item, in the same order
+    pub entries: Vec<Entry>,
     items: Vec<Item>,
-    cwd: PathBuf,
     pickup: PathBuf,
-}
-
-impl Plan {
-    /// Every source with its destination inside the batch
-    pub fn moves(&self) -> Vec<(PathBuf, PathBuf)> {
-        self.items
-            .iter()
-            .map(|item| {
-                let destination = destination_in_batch(&item.resolved, &self.cwd);
-                (item.resolved.clone(), destination)
-            })
-            .collect()
-    }
 }
 
 pub enum PlanError {
@@ -65,7 +56,8 @@ pub struct Refusal {
 
 pub struct Outcome {
     pub batch: PathBuf,
-    pub moved: Vec<(PathBuf, PathBuf)>,
+    /// How many entries of the plan moved, counted from the first
+    pub moved: usize,
     pub failure: Option<Failure>,
 }
 
@@ -85,6 +77,7 @@ struct MoveError {
 struct Item {
     resolved: PathBuf,
     id: FileId,
+    kind: Kind,
 }
 
 struct Pickup {
@@ -115,24 +108,37 @@ pub fn plan(inputs: &[PathBuf]) -> Result<Plan, PlanError> {
     let context = build_context().map_err(PlanError::Setup)?;
     let items = check_inputs(inputs, &context)?;
     let (items, notes) = drop_redundant(items);
+    let entries = items
+        .iter()
+        .map(|item| Entry {
+            source: item.resolved.clone(),
+            path_in_batch: destination_in_batch(&item.resolved, &context.cwd),
+            kind: item.kind,
+            bytes: size::bytes_in(&item.resolved).ok(),
+        })
+        .collect();
 
     Ok(Plan {
         notes,
+        entries,
         items,
-        cwd: context.cwd,
         pickup: context.pickup.path,
     })
 }
 
 /// Moves everything in the plan into one new batch folder.
-pub fn execute(plan: &Plan) -> Result<Outcome, String> {
+pub fn execute(plan: &Plan, reason: Option<&str>, agents: &[Agent]) -> Result<Outcome, String> {
+    let batch = create_batch(&plan.pickup, agents)?;
+    manifest::write(&batch, &plan.entries, reason, agents)
+        .map_err(|error| format!("cannot write the manifest in {batch:?}: {error}"))?;
+
     let mut outcome = Outcome {
-        batch: create_batch(&plan.pickup)?,
-        moved: Vec::new(),
+        batch,
+        moved: 0,
         failure: None,
     };
 
-    move_items(&plan.items, &plan.cwd, &mut outcome);
+    move_items(plan, &mut outcome);
     Ok(outcome)
 }
 
@@ -320,7 +326,11 @@ fn check_input(input: &Path, context: &Context) -> Result<Item, Refusal> {
             LEAVE_IT,
         ));
     }
-    Ok(Item { resolved, id })
+    Ok(Item {
+        resolved,
+        id,
+        kind: Kind::of(&metadata),
+    })
 }
 
 /// Resolves the folder part of the input and keeps the final name as given,
@@ -372,26 +382,31 @@ fn is_inside_another(item: &Item, all_ids: &[FileId]) -> bool {
         .any(|ancestor| all_ids.contains(&file_id(&ancestor)))
 }
 
-fn create_batch(pickup: &Path) -> Result<PathBuf, String> {
+fn create_batch(pickup: &Path, agents: &[Agent]) -> Result<PathBuf, String> {
     private_dir_builder(true)
         .create(pickup)
         .map_err(|error| format!("cannot create {pickup:?}: {error}"))?;
-    let timestamp =
-        clock::local_timestamp().map_err(|error| format!("cannot read the time: {error}"))?;
+    let timestamp = clock::local_time(clock::COMPACT)
+        .map_err(|error| format!("cannot read the time: {error}"))?;
 
-    create_unused_batch(pickup, &timestamp, random_hex)
+    let prefix = match agents::label(agents) {
+        Some(label) => format!("{timestamp}-{label}"),
+        None => timestamp,
+    };
+
+    create_unused_batch(pickup, &prefix, random_hex)
 }
 
 /// Tries one suffix after another until a batch folder with a new name exists.
 fn create_unused_batch(
     pickup: &Path,
-    timestamp: &str,
+    prefix: &str,
     mut next_suffix: impl FnMut() -> io::Result<String>,
 ) -> Result<PathBuf, String> {
     for _ in 0..BATCH_NAME_ATTEMPTS {
         let suffix =
             next_suffix().map_err(|error| format!("cannot read {RANDOM_SOURCE}: {error}"))?;
-        let batch = pickup.join(format!("{timestamp}-{suffix}"));
+        let batch = pickup.join(format!("{prefix}-{suffix}"));
         match private_dir_builder(false).create(&batch) {
             Ok(()) => return Ok(batch),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -416,17 +431,16 @@ fn random_hex() -> io::Result<String> {
     Ok(format!("{:02x}{:02x}", bytes[0], bytes[1]))
 }
 
-fn move_items(items: &[Item], cwd: &Path, outcome: &mut Outcome) {
-    for (index, item) in items.iter().enumerate() {
-        let relative = destination_in_batch(&item.resolved, cwd);
-        match move_item(item, &outcome.batch.join(&relative)) {
-            Ok(()) => outcome.moved.push((item.resolved.clone(), relative)),
+fn move_items(plan: &Plan, outcome: &mut Outcome) {
+    for (index, (item, entry)) in plan.items.iter().zip(&plan.entries).enumerate() {
+        match move_item(item, &outcome.batch.join(&entry.path_in_batch)) {
+            Ok(()) => outcome.moved += 1,
             Err(error) => {
                 outcome.failure = Some(Failure {
                     item: item.resolved.clone(),
                     reason: error.reason,
                     may_have_moved: error.may_have_moved,
-                    not_attempted: items[index + 1..]
+                    not_attempted: plan.items[index + 1..]
                         .iter()
                         .map(|rest| rest.resolved.clone())
                         .collect(),

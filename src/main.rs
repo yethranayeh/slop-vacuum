@@ -2,9 +2,12 @@
 compile_error!("slopvac currently only supports macOS. For now at least.");
 
 mod advice;
+mod agents;
 mod clock;
+mod manifest;
 mod put;
 mod rename;
+mod size;
 
 use std::env;
 use std::ffi::OsString;
@@ -13,9 +16,12 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
 
-use put::{Outcome, PlanError};
+use advice::PutOptions;
+use manifest::Entry;
+use put::{Outcome, Plan, PlanError};
 
 // Same code that clap uses for a mistyped command
 const EXIT_USAGE: u8 = 2;
@@ -31,13 +37,15 @@ batch and deletes it. Run slopvac put --help for details.";
 
 const PUT_DETAILS: &str = "\
 Examples:
-  slopvac put dist-old tmp/shot.png
+  slopvac put --reason \"replaced by dist\" dist-old tmp/shot.png
   slopvac put --dry-run node_modules
   slopvac put -- -file-starting-with-a-dash
 
 What happens:
   Every path is checked first. If one is refused, nothing moves.
   Folders move whole. Symlinks move as links. Nothing is overwritten.
+  MANIFEST.json in the batch records the reason, the agent and every
+  original path.
   If a move fails, put stops there and lists what moved and what did not.
 
 After a put:
@@ -73,6 +81,10 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
 
+        /// Why these can go, for the user who reviews them
+        #[arg(long, value_name = "TEXT", value_parser = NonEmptyStringValueParser::new())]
+        reason: Option<String>,
+
         /// Files, folders or symlinks to put out for pickup
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -86,7 +98,17 @@ fn main() -> ExitCode {
     };
 
     match cli.command {
-        Command::Put { dry_run, paths } => run_put(&paths, dry_run),
+        Command::Put {
+            dry_run,
+            reason,
+            paths,
+        } => {
+            let options = PutOptions {
+                dry_run,
+                reason: reason.as_deref(),
+            };
+            run_put(&paths, options)
+        }
     }
 }
 
@@ -118,27 +140,35 @@ fn report_usage_error(error: &clap::Error) -> ExitCode {
     }
 }
 
-fn run_put(paths: &[PathBuf], dry_run: bool) -> ExitCode {
+fn run_put(paths: &[PathBuf], options: PutOptions<'_>) -> ExitCode {
     let plan = match put::plan(paths) {
         Ok(plan) => plan,
-        Err(error) => return report_plan_error(&error, dry_run),
+        Err(error) => return report_plan_error(&error, options),
     };
 
     for note in &plan.notes {
         print_line(note);
     }
 
-    if dry_run {
+    if options.dry_run {
+        let real_run = PutOptions {
+            dry_run: false,
+            ..options
+        };
         print_line("Dry run. Nothing was moved.");
-        print_moves(&plan.moves());
+        print_entries(&plan.entries);
         print_line("The paths passed the checks. A real run can still fail, for example on");
         print_line("missing permissions.");
-        print_line(format_args!("Run: {}", advice::put_command(paths, false)));
+        print_line(format_args!(
+            "Run: {}",
+            advice::put_command(paths, real_run)
+        ));
         return ExitCode::SUCCESS;
     }
 
-    match put::execute(&plan) {
-        Ok(outcome) => report_outcome(&outcome),
+    let agents = agents::detect(|name| env::var(name).ok());
+    match put::execute(&plan, options.reason, &agents) {
+        Ok(outcome) => report_outcome(&plan, &outcome, options),
         Err(problem) => {
             print_error(format_args!("error: {problem}"));
             print_error("Nothing was moved.");
@@ -149,13 +179,18 @@ fn run_put(paths: &[PathBuf], dry_run: bool) -> ExitCode {
     }
 }
 
-fn print_moves(moves: &[(PathBuf, PathBuf)]) {
-    for (source, destination) in moves {
-        print_line(format_args!("{source:?} -> {destination:?}"));
+fn print_entries(entries: &[Entry]) {
+    for entry in entries {
+        print_line(format_args!(
+            "{:?} -> {:?} ({})",
+            entry.source,
+            entry.path_in_batch,
+            size::describe(entry.bytes)
+        ));
     }
 }
 
-fn report_plan_error(error: &PlanError, dry_run: bool) -> ExitCode {
+fn report_plan_error(error: &PlanError, options: PutOptions<'_>) -> ExitCode {
     match error {
         PlanError::Setup(problem) => {
             print_error(format_args!("error: {problem}"));
@@ -176,7 +211,7 @@ fn report_plan_error(error: &PlanError, dry_run: bool) -> ExitCode {
                 print_error("The other paths passed the checks. To continue with only those:");
                 print_error(format_args!(
                     "Run: {}",
-                    advice::put_command(accepted, dry_run)
+                    advice::put_command(accepted, options)
                 ));
             }
         }
@@ -184,14 +219,16 @@ fn report_plan_error(error: &PlanError, dry_run: bool) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn report_outcome(outcome: &Outcome) -> ExitCode {
-    let moved = outcome.moved.len();
+fn report_outcome(plan: &Plan, outcome: &Outcome, options: PutOptions<'_>) -> ExitCode {
+    let moved = outcome.moved;
     print_line(format_args!("Batch: {:?}", outcome.batch));
-    print_moves(&outcome.moved);
+    print_entries(&plan.entries[..moved]);
 
     let Some(failure) = &outcome.failure else {
+        let total_bytes = plan.entries.iter().map(|entry| entry.bytes).sum();
         print_line(format_args!(
-            "Moved {moved} of {moved}. Tell the user this batch is ready for review."
+            "Moved {moved} of {moved}, {}. Tell the user this batch is ready for review.",
+            size::describe(total_bytes)
         ));
         print_line("Leave the batch alone. Only the user deletes it.");
         return ExitCode::SUCCESS;
@@ -207,7 +244,7 @@ fn report_outcome(outcome: &Outcome) -> ExitCode {
 
     let nothing_moved = moved == 0 && !failure.may_have_moved;
     if nothing_moved {
-        print_error("Nothing was moved. The batch folder is empty.");
+        print_error("Nothing was moved. The batch has only its manifest.");
     } else {
         let total = moved + 1 + failure.not_attempted.len();
         print_error(format_args!(
@@ -219,7 +256,7 @@ fn report_outcome(outcome: &Outcome) -> ExitCode {
     if !failure.not_attempted.is_empty() {
         print_error(format_args!(
             "To continue with the rest, run: {}",
-            advice::put_command(&failure.not_attempted, false)
+            advice::put_command(&failure.not_attempted, options)
         ));
     }
 

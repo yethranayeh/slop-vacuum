@@ -5,6 +5,17 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
+const AGENT_VARIABLES: [&str; 8] = [
+    "AI_AGENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_SANDBOX",
+    "CODEX_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "OPENCODE",
+    "OPENCODE_SESSION_ID",
+];
+
 /// A private HOME, pickup folder and working folder inside one temporary folder.
 struct Sandbox {
     _guard: TempDir,
@@ -37,6 +48,11 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("SLOPVAC_PICKUP", &self.pickup)
             .current_dir(&self.work);
+
+        // The tests may themselves be run by an agent.
+        for variable in AGENT_VARIABLES {
+            command.env_remove(variable);
+        }
         command
     }
 
@@ -70,6 +86,11 @@ impl Sandbox {
             Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    fn manifest(&self) -> serde_json::Value {
+        let text = fs::read_to_string(self.only_batch().join("MANIFEST.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
     }
 
     fn only_batch(&self) -> PathBuf {
@@ -579,6 +600,21 @@ fn stops_at_the_first_failed_move_and_lists_what_was_not_attempted() {
     let last = sandbox.work.join("last.txt");
     assert_eq!(lines.len(), 5, "{errors}");
     assert!(lines[0].starts_with(&format!("Failed: {:?}: ", locked.join("blocked.txt"))));
+    let manifest = sandbox.manifest();
+    let recorded: Vec<&str> = manifest["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["source"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            sandbox.work.join("first.txt").to_str().unwrap(),
+            locked.join("blocked.txt").to_str().unwrap(),
+            last.to_str().unwrap(),
+        ]
+    );
     assert_eq!(lines[1], format!("Not attempted: {last:?}"));
     assert!(lines[2].starts_with("Moved 1 of 3."), "{errors}");
     assert!(lines[3].contains("Do not delete it another way."));
@@ -638,7 +674,8 @@ fn a_finished_put_says_what_to_tell_the_user() {
     let output = sandbox.put(&["a.txt", "b.txt"]);
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stdout(&output).contains("Moved 2 of 2. Tell the user"));
+    assert!(stdout(&output).contains("-> \"files/a.txt\" (1 B)"));
+    assert!(stdout(&output).contains("Moved 2 of 2, 2 B. Tell the user"));
     assert!(stdout(&output).contains("Only the user deletes it."));
 }
 
@@ -659,13 +696,98 @@ fn a_pickup_folder_that_cannot_be_written_moves_nothing() {
 }
 
 #[test]
+fn the_manifest_traces_every_item_to_its_source() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+    sandbox.write("dist/sub/b.txt", "bb");
+    symlink("a.txt", sandbox.work.join("link")).unwrap();
+    let outside = sandbox.root.join("outside.txt");
+    fs::write(&outside, "four").unwrap();
+
+    let output = sandbox
+        .command()
+        .args(["put", "--reason", "old \"build\"", "a.txt", "dist", "link"])
+        .arg(&outside)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let batch = sandbox.only_batch();
+    let manifest = sandbox.manifest();
+    assert_eq!(manifest["reason"], "old \"build\"");
+    let time = manifest["put_out_at"].as_str().unwrap();
+    assert_eq!(time.len(), "2026-12-20T11:30:00+0100".len(), "{time}");
+
+    let items = manifest["items"].as_array().unwrap();
+    let expected = [
+        (sandbox.work.join("a.txt"), "file", 1),
+        (sandbox.work.join("dist"), "folder", 2),
+        (sandbox.work.join("link"), "symlink", 5),
+        (outside, "file", 4),
+    ];
+    assert_eq!(items.len(), expected.len());
+    for (item, (source, kind, bytes)) in items.iter().zip(expected) {
+        assert_eq!(item["source"], source.to_str().unwrap());
+        assert_eq!(item["kind"], kind);
+        assert_eq!(item["bytes"], bytes);
+        let moved = batch.join(item["path_in_batch"].as_str().unwrap());
+        assert!(fs::symlink_metadata(moved).is_ok(), "{item}");
+        assert!(fs::symlink_metadata(source).is_err(), "{item}");
+    }
+    assert_eq!(mode_of(&batch.join("MANIFEST.json")), 0o600);
+}
+
+#[test]
+fn the_batch_shows_which_agents_made_it() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+
+    let output = sandbox
+        .command()
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_SESSION_ID", "outer")
+        .env("OPENCODE", "1")
+        .args(["put", "a.txt"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let batch = sandbox.only_batch();
+    let name = batch.file_name().unwrap().to_str().unwrap();
+    assert!(name.contains("-claude-code+opencode-"), "{name}");
+    let agents = &sandbox.manifest()["agents"];
+    assert_eq!(agents[0]["client"], "claude-code");
+    assert_eq!(agents[0]["session"], "outer");
+    assert_eq!(agents[1]["client"], "opencode");
+    assert!(agents[1]["session"].is_null());
+}
+
+#[test]
+fn a_folder_that_cannot_be_measured_still_moves() {
+    let sandbox = Sandbox::new();
+    sandbox.write("dist/closed/a.txt", "a");
+    let closed = sandbox.work.join("dist/closed");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let output = sandbox.put(&["dist"]);
+
+    let moved = sandbox.only_batch().join("files/dist/closed");
+    fs::set_permissions(&moved, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Moved 1 of 1, size unknown."));
+    let manifest = sandbox.manifest();
+    assert!(manifest["items"][0]["bytes"].is_null());
+    assert!(manifest["reason"].is_null());
+}
+
+#[test]
 fn a_dry_run_shows_the_plan_and_changes_nothing() {
     let sandbox = Sandbox::new();
     sandbox.write("dist/a.txt", "a");
 
     let output = sandbox
         .command()
-        .args(["put", "--dry-run", "dist"])
+        .args(["put", "--dry-run", "--reason", "old build", "dist"])
         .output()
         .unwrap();
 
@@ -676,7 +798,7 @@ fn a_dry_run_shows_the_plan_and_changes_nothing() {
         "{:?} -> \"files/dist\"",
         sandbox.work.join("dist")
     )));
-    assert!(printed.ends_with("Run: slopvac put dist\n"));
+    assert!(printed.ends_with("Run: slopvac put --reason 'old build' dist\n"));
     assert!(sandbox.work.join("dist/a.txt").exists());
     assert!(!sandbox.pickup.exists());
 }

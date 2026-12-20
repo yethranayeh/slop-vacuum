@@ -15,6 +15,13 @@ const RM_LONG_FLAGS: [&str; 5] = [
     "--dir",
 ];
 
+/// The options of a put command, so a suggested command keeps them
+#[derive(Clone, Copy)]
+pub struct PutOptions<'a> {
+    pub dry_run: bool,
+    pub reason: Option<&'a str>,
+}
+
 /// Explains a mistyped command in terms of the one that was probably meant.
 /// Without a safe guess this is `None`, and the caller shows clap's own error.
 pub fn for_usage_error(kind: ErrorKind, args: &[OsString]) -> Option<String> {
@@ -46,7 +53,7 @@ pub fn for_usage_error(kind: ErrorKind, args: &[OsString]) -> Option<String> {
     let command = if words.is_empty() {
         "slopvac put <path>".to_string()
     } else {
-        put_command(&words, guess.dry_run)
+        put_command(&words, guess.options)
     };
     Some(format!(
         "error: {problem}\nNothing was moved.\nRun: {command}"
@@ -55,19 +62,26 @@ pub fn for_usage_error(kind: ErrorKind, args: &[OsString]) -> Option<String> {
 
 struct Guess<'a> {
     words: Vec<&'a OsStr>,
-    dry_run: bool,
+    options: PutOptions<'a>,
 }
 
 fn read_guess(args: &[OsString]) -> Option<Guess<'_>> {
     let mut words = Vec::new();
-    let mut dry_run = false;
+    let mut options = PutOptions {
+        dry_run: false,
+        reason: None,
+    };
     let mut args = args.iter();
 
     while let Some(arg) = args.next() {
         if arg == "--" {
             words.extend(args.by_ref().map(OsString::as_os_str));
         } else if arg == "--dry-run" {
-            dry_run = true;
+            options.dry_run = true;
+        } else if arg == "--reason" {
+            options.reason = Some(args.next()?.to_str()?);
+        } else if let Some(reason) = arg.to_str().and_then(|arg| arg.strip_prefix("--reason=")) {
+            options.reason = Some(reason);
         } else if is_rm_flag(arg) {
             continue;
         } else if arg.as_bytes().starts_with(b"-") {
@@ -77,7 +91,7 @@ fn read_guess(args: &[OsString]) -> Option<Guess<'_>> {
         }
     }
 
-    Some(Guess { words, dry_run })
+    Some(Guess { words, options })
 }
 
 fn is_rm_flag(arg: &OsStr) -> bool {
@@ -98,11 +112,16 @@ fn is_rm_flag(arg: &OsStr) -> bool {
 }
 
 /// A put command that is safe to paste into bash or zsh
-pub fn put_command<P: AsRef<OsStr>>(paths: &[P], dry_run: bool) -> String {
+pub fn put_command<P: AsRef<OsStr>>(paths: &[P], options: PutOptions<'_>) -> String {
     let mut command = "slopvac put".to_string();
 
-    if dry_run {
+    if options.dry_run {
         command.push_str(" --dry-run");
+    }
+
+    if let Some(reason) = options.reason {
+        command.push_str(" --reason ");
+        command.push_str(&shell_quote(OsStr::new(reason)));
     }
 
     if paths
@@ -192,6 +211,14 @@ mod tests {
             ),
             (vec!["rm", "-rf", "dist"], "Run: slopvac put dist"),
             (vec!["delete", "dist"], "Run: slopvac put dist"),
+            (
+                vec!["put", "-rf", "--reason", "old build", "dist"],
+                "Run: slopvac put --reason 'old build' dist",
+            ),
+            (
+                vec!["rm", "--reason=old", "dist"],
+                "Run: slopvac put --reason old dist",
+            ),
             (vec!["rm", "--", "-odd"], "Run: slopvac put -- -odd"),
             (vec!["rm"], "Run: slopvac put <path>"),
             (vec!["Cargo.toml"], "Run: slopvac put Cargo.toml"),
