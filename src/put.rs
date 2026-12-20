@@ -271,9 +271,18 @@ fn create_batch(pickup: &Path) -> Result<PathBuf, String> {
     let timestamp =
         clock::local_timestamp().map_err(|error| format!("cannot read the time: {error}"))?;
 
+    create_unused_batch(pickup, &timestamp, random_hex)
+}
+
+/// Tries one suffix after another until a batch folder with a new name exists.
+fn create_unused_batch(
+    pickup: &Path,
+    timestamp: &str,
+    mut next_suffix: impl FnMut() -> io::Result<String>,
+) -> Result<PathBuf, String> {
     for _ in 0..BATCH_NAME_ATTEMPTS {
         let suffix =
-            random_hex().map_err(|error| format!("cannot read {RANDOM_SOURCE}: {error}"))?;
+            next_suffix().map_err(|error| format!("cannot read {RANDOM_SOURCE}: {error}"))?;
         let batch = pickup.join(format!("{timestamp}-{suffix}"));
         match private_dir_builder(false).create(&batch) {
             Ok(()) => return Ok(batch),
@@ -380,5 +389,54 @@ mod tests {
     #[test]
     fn refuses_an_item_on_another_device() {
         assert!(refusal_for("/dev/null").contains("different device"));
+    }
+
+    #[cfg(feature = "move-tests")]
+    #[test]
+    fn a_taken_batch_name_is_skipped_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = dir.path().join("time-aaaa");
+        fs::create_dir(&taken).unwrap();
+        fs::write(taken.join("old.txt"), "old").unwrap();
+        let mut suffixes = ["aaaa", "bbbb"].into_iter();
+
+        let batch = create_unused_batch(dir.path(), "time", || {
+            Ok(suffixes.next().unwrap().to_string())
+        });
+
+        assert_eq!(batch.unwrap(), dir.path().join("time-bbbb"));
+        assert_eq!(fs::read_to_string(taken.join("old.txt")).unwrap(), "old");
+    }
+
+    #[cfg(feature = "move-tests")]
+    #[test]
+    fn gives_up_when_every_batch_name_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("time-aaaa")).unwrap();
+        let mut attempts = 0;
+
+        let batch = create_unused_batch(dir.path(), "time", || {
+            attempts += 1;
+            Ok("aaaa".to_string())
+        });
+
+        assert!(batch.unwrap_err().contains("unused batch name"));
+        assert_eq!(attempts, BATCH_NAME_ATTEMPTS);
+    }
+
+    #[cfg(feature = "move-tests")]
+    #[test]
+    fn other_batch_errors_are_reported_without_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let mut attempts = 0;
+
+        let batch = create_unused_batch(&missing, "time", || {
+            attempts += 1;
+            Ok("aaaa".to_string())
+        });
+
+        assert!(batch.unwrap_err().contains("cannot create"));
+        assert_eq!(attempts, 1);
     }
 }

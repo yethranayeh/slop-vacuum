@@ -354,6 +354,28 @@ fn two_calls_create_two_batches() {
 }
 
 #[test]
+fn batch_names_are_the_date_the_time_and_four_hex_digits() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+
+    let output = sandbox.put(&["a.txt"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let batch = sandbox.only_batch();
+    let name = batch.file_name().unwrap().to_str().unwrap();
+    let parts: Vec<&str> = name.split('-').collect();
+    let lengths: Vec<usize> = parts.iter().map(|part| part.len()).collect();
+    assert_eq!(lengths, [8, 6, 4], "{name}");
+    assert!(
+        parts[..2]
+            .iter()
+            .all(|part| part.chars().all(|c| c.is_ascii_digit())),
+        "{name}"
+    );
+    assert!(parts[2].chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+}
+
+#[test]
 fn created_folders_are_private() {
     let sandbox = Sandbox::new();
     let nested_pickup = sandbox.root.join("missing/parent/SlopVacuum");
@@ -431,6 +453,64 @@ fn unset_home_without_a_pickup_override_is_an_error() {
 }
 
 #[test]
+fn relative_home_without_a_pickup_override_is_an_error() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+
+    let output = sandbox
+        .command()
+        .env("HOME", "relative-home")
+        .env_remove("SLOPVAC_PICKUP")
+        .args(["put", "a.txt"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("not absolute"));
+    assert!(sandbox.work.join("a.txt").exists());
+    assert!(!sandbox.work.join("relative-home").exists());
+}
+
+#[test]
+fn pickup_path_that_is_a_file_is_an_error() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+    fs::write(&sandbox.pickup, "a file").unwrap();
+
+    let output = sandbox.put(&["a.txt"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("is not a folder"));
+    assert!(sandbox.work.join("a.txt").exists());
+    assert_eq!(fs::read_to_string(&sandbox.pickup).unwrap(), "a file");
+}
+
+#[test]
+fn unreadable_pickup_path_is_an_error_and_not_treated_as_missing() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+    let locked = sandbox.root.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let output = sandbox
+        .command()
+        .env("SLOPVAC_PICKUP", locked.join("SlopVacuum"))
+        .args(["put", "a.txt"])
+        .output()
+        .unwrap();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("cannot read"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(sandbox.work.join("a.txt").exists());
+}
+
+#[test]
 fn relative_or_empty_pickup_override_is_an_error() {
     for value in ["relative/pickup", ""] {
         let sandbox = Sandbox::new();
@@ -473,10 +553,16 @@ fn stops_at_the_first_failed_move_and_lists_what_was_not_attempted() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout(&output).contains("files/first.txt"));
-    assert!(stderr(&output).contains("Failed:"));
-    assert!(stderr(&output).contains("blocked.txt"));
-    assert!(stderr(&output).contains("Not attempted:"));
-    assert!(stderr(&output).contains("last.txt"));
+
+    let errors = stderr(&output);
+    let lines: Vec<&str> = errors.lines().collect();
+    assert_eq!(lines.len(), 2, "{errors}");
+    assert!(lines[0].starts_with(&format!("Failed: {:?}: ", locked.join("blocked.txt"))));
+    assert_eq!(
+        lines[1],
+        format!("Not attempted: {:?}", sandbox.work.join("last.txt"))
+    );
+
     assert!(sandbox.only_batch().join("files/first.txt").exists());
     assert!(locked.join("blocked.txt").exists());
     assert!(sandbox.work.join("last.txt").exists());
