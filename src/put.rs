@@ -16,8 +16,10 @@ const OUTSIDE_CWD_DIR: &str = "outside";
 const PRIVATE_DIR_MODE: u32 = 0o700;
 const BATCH_NAME_ATTEMPTS: u32 = 10;
 const RANDOM_SOURCE: &str = "/dev/urandom";
-const PROTECTED_REASON: &str =
-    "is or contains the root, the home folder, the pickup folder or the current folder";
+const LEAVE_IT: &str = "Leave it in place and tell the user. Do not delete it another way.";
+const CHECK_THE_PATH: &str =
+    "Check the spelling and the current folder. An earlier put may have moved it already.";
+const ALREADY_OUT: &str = "It is already out for pickup. Only the user deletes it.";
 
 /// Device and inode, which identify a file even when path spelling differs.
 type FileId = (u64, u64);
@@ -26,9 +28,43 @@ fn file_id(metadata: &Metadata) -> FileId {
     (metadata.dev(), metadata.ino())
 }
 
+/// Checked inputs that are ready to move. Making a plan changes nothing on disk.
+pub struct Plan {
+    pub notes: Vec<String>,
+    items: Vec<Item>,
+    cwd: PathBuf,
+    pickup: PathBuf,
+}
+
+impl Plan {
+    /// Every source with its destination inside the batch
+    pub fn moves(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.items
+            .iter()
+            .map(|item| {
+                let destination = destination_in_batch(&item.resolved, &self.cwd);
+                (item.resolved.clone(), destination)
+            })
+            .collect()
+    }
+}
+
+pub enum PlanError {
+    Setup(String),
+    Refused {
+        refusals: Vec<Refusal>,
+        accepted: Vec<PathBuf>,
+    },
+}
+
+pub struct Refusal {
+    pub input: PathBuf,
+    pub reason: String,
+    pub advice: &'static str,
+}
+
 pub struct Outcome {
     pub batch: PathBuf,
-    pub notes: Vec<String>,
     pub moved: Vec<(PathBuf, PathBuf)>,
     pub failure: Option<Failure>,
 }
@@ -36,7 +72,14 @@ pub struct Outcome {
 pub struct Failure {
     pub item: PathBuf,
     pub reason: String,
+    /// The move went through, but the result could not be confirmed
+    pub may_have_moved: bool,
     pub not_attempted: Vec<PathBuf>,
+}
+
+struct MoveError {
+    reason: String,
+    may_have_moved: bool,
 }
 
 struct Item {
@@ -54,25 +97,42 @@ struct Pickup {
     chain_ids: HashSet<FileId>,
 }
 
+/// A folder that must stay in place, along with every folder that contains it
+struct Protected {
+    name: &'static str,
+    own_id: Option<FileId>,
+    chain_ids: HashSet<FileId>,
+}
+
 struct Context {
     cwd: PathBuf,
     pickup: Pickup,
-    protected: HashSet<FileId>,
+    protected: Vec<Protected>,
 }
 
-/// Checks every input first, then moves them all into one new batch folder.
-pub fn run(inputs: &[PathBuf]) -> Result<Outcome, Vec<String>> {
-    let context = build_context().map_err(|problem| vec![problem])?;
-    let (items, notes) = check_inputs(inputs, &context)?;
-    let batch = create_batch(&context.pickup.path).map_err(|problem| vec![problem])?;
-    let mut outcome = Outcome {
-        batch,
+/// Checks every input without changing anything on disk.
+pub fn plan(inputs: &[PathBuf]) -> Result<Plan, PlanError> {
+    let context = build_context().map_err(PlanError::Setup)?;
+    let items = check_inputs(inputs, &context)?;
+    let (items, notes) = drop_redundant(items);
+
+    Ok(Plan {
         notes,
+        items,
+        cwd: context.cwd,
+        pickup: context.pickup.path,
+    })
+}
+
+/// Moves everything in the plan into one new batch folder.
+pub fn execute(plan: &Plan) -> Result<Outcome, String> {
+    let mut outcome = Outcome {
+        batch: create_batch(&plan.pickup)?,
         moved: Vec::new(),
         failure: None,
     };
 
-    move_items(&items, &context.cwd, &mut outcome);
+    move_items(&plan.items, &plan.cwd, &mut outcome);
     Ok(outcome)
 }
 
@@ -81,19 +141,52 @@ fn build_context() -> Result<Context, String> {
     let cwd = env::current_dir()
         .and_then(fs::canonicalize)
         .map_err(|error| format!("cannot read the current folder: {error}"))?;
-    let mut protected = HashSet::new();
-
-    protected.extend(ancestor_ids(&cwd));
-    protected.extend(pickup.chain_ids.iter().copied());
+    let mut protected = Vec::new();
 
     if let Some(home) = env::var_os(HOME_ENV).and_then(|home| fs::canonicalize(home).ok()) {
-        protected.extend(ancestor_ids(&home));
+        protected.push(protect("your home folder", &home));
     }
+
+    protected.push(protect_pickup(&pickup));
+    protected.push(protect("the current folder", &cwd));
 
     Ok(Context {
         cwd,
         pickup,
         protected,
+    })
+}
+
+fn protect(name: &'static str, folder: &Path) -> Protected {
+    Protected {
+        name,
+        own_id: fs::symlink_metadata(folder)
+            .ok()
+            .map(|metadata| file_id(&metadata)),
+        chain_ids: ancestor_ids(folder),
+    }
+}
+
+fn protect_pickup(pickup: &Pickup) -> Protected {
+    Protected {
+        name: "the pickup folder",
+        own_id: pickup.own_id,
+        chain_ids: pickup.chain_ids.clone(),
+    }
+}
+
+/// Says which protected folder this is or contains.
+fn protected_reason(id: FileId, protected: &[Protected]) -> Option<String> {
+    let is = protected
+        .iter()
+        .find(|folder| folder.own_id == Some(id))
+        .map(|folder| format!("this is {}", folder.name));
+
+    is.or_else(|| {
+        protected
+            .iter()
+            .find(|folder| folder.chain_ids.contains(&id))
+            .map(|folder| format!("this folder contains {}", folder.name))
     })
 }
 
@@ -154,39 +247,59 @@ fn ancestor_ids(path: &Path) -> HashSet<FileId> {
         .collect()
 }
 
-fn check_inputs(
-    inputs: &[PathBuf],
-    context: &Context,
-) -> Result<(Vec<Item>, Vec<String>), Vec<String>> {
+fn check_inputs(inputs: &[PathBuf], context: &Context) -> Result<Vec<Item>, PlanError> {
     let mut items = Vec::new();
+    let mut accepted = Vec::new();
     let mut refusals = Vec::new();
 
     for input in inputs {
         match check_input(input, context) {
-            Ok(item) => items.push(item),
-            Err(reason) => refusals.push(format!("Refused {input:?}: {reason}")),
+            Ok(item) => {
+                items.push(item);
+                accepted.push(input.clone());
+            }
+            Err(refusal) => refusals.push(refusal),
         }
     }
 
     if !refusals.is_empty() {
-        return Err(refusals);
+        return Err(PlanError::Refused { refusals, accepted });
     }
 
-    Ok(drop_redundant(items))
+    Ok(items)
 }
 
-fn check_input(input: &Path, context: &Context) -> Result<Item, String> {
-    let resolved = resolve(input).map_err(|error| describe_resolve_error(&error))?;
-    let metadata =
-        fs::symlink_metadata(&resolved).map_err(|error| describe_resolve_error(&error))?;
+fn check_input(input: &Path, context: &Context) -> Result<Item, Refusal> {
+    let refuse = |reason: &str, advice| Refusal {
+        input: input.to_path_buf(),
+        reason: reason.to_string(),
+        advice,
+    };
+    let unresolved = |error: io::Error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            refuse("does not exist", CHECK_THE_PATH)
+        } else {
+            refuse(&error.to_string(), LEAVE_IT)
+        }
+    };
+
+    let resolved = resolve(input).map_err(unresolved)?;
+    let metadata = fs::symlink_metadata(&resolved).map_err(unresolved)?;
     let id = file_id(&metadata);
 
-    if metadata.is_dir() && context.protected.contains(&id) {
-        return Err(PROTECTED_REASON.to_string());
+    if resolved == Path::new("/") {
+        return Err(refuse("this is the root of the disk", LEAVE_IT));
+    }
+
+    if let Some(reason) = protected_reason(id, &context.protected) {
+        return Err(refuse(&reason, LEAVE_IT));
     }
 
     if resolved.parent() == Some(Path::new("/")) {
-        return Err("is a direct child of the root".to_string());
+        return Err(refuse(
+            "this is directly under the root of the disk",
+            LEAVE_IT,
+        ));
     }
 
     if let Some(pickup_id) = context.pickup.own_id {
@@ -197,12 +310,15 @@ fn check_input(input: &Path, context: &Context) -> Result<Item, String> {
             .any(|ancestor| file_id(&ancestor) == pickup_id);
 
         if inside {
-            return Err("is inside the pickup folder".to_string());
+            return Err(refuse("this is inside the pickup folder", ALREADY_OUT));
         }
     }
 
     if metadata.dev() != context.pickup.device {
-        return Err("is on a different device than the pickup folder".to_string());
+        return Err(refuse(
+            "this is on a different disk than the pickup folder",
+            LEAVE_IT,
+        ));
     }
     Ok(Item { resolved, id })
 }
@@ -219,14 +335,6 @@ fn resolve(input: &Path) -> io::Result<PathBuf> {
             Ok(fs::canonicalize(parent)?.join(name))
         }
         None => fs::canonicalize(input),
-    }
-}
-
-fn describe_resolve_error(error: &io::Error) -> String {
-    if error.kind() == io::ErrorKind::NotFound {
-        "does not exist".to_string()
-    } else {
-        error.to_string()
     }
 }
 
@@ -313,10 +421,11 @@ fn move_items(items: &[Item], cwd: &Path, outcome: &mut Outcome) {
         let relative = destination_in_batch(&item.resolved, cwd);
         match move_item(item, &outcome.batch.join(&relative)) {
             Ok(()) => outcome.moved.push((item.resolved.clone(), relative)),
-            Err(reason) => {
+            Err(error) => {
                 outcome.failure = Some(Failure {
                     item: item.resolved.clone(),
-                    reason,
+                    reason: error.reason,
+                    may_have_moved: error.may_have_moved,
                     not_attempted: items[index + 1..]
                         .iter()
                         .map(|rest| rest.resolved.clone())
@@ -340,20 +449,32 @@ fn destination_in_batch(resolved: &Path, cwd: &Path) -> PathBuf {
     }
 }
 
-fn move_item(item: &Item, destination: &Path) -> Result<(), String> {
+fn move_item(item: &Item, destination: &Path) -> Result<(), MoveError> {
+    let not_moved = |reason| MoveError {
+        reason,
+        may_have_moved: false,
+    };
+    let unconfirmed = |reason| MoveError {
+        reason,
+        may_have_moved: true,
+    };
+
     if let Some(parent) = destination.parent() {
         private_dir_builder(true)
             .create(parent)
-            .map_err(|error| format!("cannot create {parent:?}: {error}"))?;
+            .map_err(|error| not_moved(format!("cannot create {parent:?}: {error}")))?;
     }
 
-    rename_no_replace(&item.resolved, destination).map_err(|error| error.to_string())?;
+    rename_no_replace(&item.resolved, destination).map_err(|error| not_moved(error.to_string()))?;
 
-    let moved = fs::symlink_metadata(destination)
-        .map_err(|error| format!("moved but cannot confirm the destination: {error}"))?;
+    let moved = fs::symlink_metadata(destination).map_err(|error| {
+        unconfirmed(format!("moved but cannot confirm the destination: {error}"))
+    })?;
 
     if file_id(&moved) != item.id {
-        return Err("moved but the destination is not the item that was checked".to_string());
+        return Err(unconfirmed(
+            "moved but the destination is not the item that was checked".to_string(),
+        ));
     }
 
     Ok(())
@@ -364,12 +485,12 @@ mod tests {
     use super::*;
 
     /// Checks a real system path without any code that could move it.
-    fn refusal_for(path: &str) -> String {
+    fn refusal_for(path: &str) -> Refusal {
         let dir = tempfile::tempdir().unwrap();
         let pickup = locate_pickup(dir.path().to_path_buf()).unwrap();
         let context = Context {
             cwd: dir.path().to_path_buf(),
-            protected: pickup.chain_ids.clone(),
+            protected: vec![protect_pickup(&pickup)],
             pickup,
         };
 
@@ -378,17 +499,20 @@ mod tests {
 
     #[test]
     fn refuses_the_root() {
-        assert_eq!(refusal_for("/"), PROTECTED_REASON);
+        let refusal = refusal_for("/");
+        assert_eq!(refusal.reason, "this is the root of the disk");
+        assert_eq!(refusal.advice, LEAVE_IT);
     }
 
     #[test]
     fn refuses_a_direct_child_of_the_root() {
-        assert!(refusal_for("/tmp").contains("direct child of the root"));
+        let refusal = refusal_for("/tmp");
+        assert!(refusal.reason.contains("directly under the root"));
     }
 
     #[test]
     fn refuses_an_item_on_another_device() {
-        assert!(refusal_for("/dev/null").contains("different device"));
+        assert!(refusal_for("/dev/null").reason.contains("different disk"));
     }
 
     #[cfg(feature = "move-tests")]

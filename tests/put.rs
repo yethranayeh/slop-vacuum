@@ -222,6 +222,8 @@ fn assert_refused(sandbox: &Sandbox, refused: &str, fragment: &str) {
         "{refused}: {}",
         stderr(&output)
     );
+    assert!(stderr(&output).contains("Nothing was moved."));
+    assert!(stderr(&output).ends_with("Run: slopvac put valid.txt\n"));
     assert!(stdout(&output).is_empty());
     assert!(sandbox.work.join("valid.txt").exists(), "{refused}");
     assert_eq!(
@@ -240,7 +242,7 @@ fn refuses_a_missing_path() {
 fn refuses_the_home_folder() {
     let sandbox = Sandbox::new();
     let home = sandbox.home.to_str().unwrap().to_string();
-    assert_refused(&sandbox, &home, "is or contains");
+    assert_refused(&sandbox, &home, "this is your home folder");
 }
 
 #[test]
@@ -249,7 +251,7 @@ fn refuses_the_pickup_folder_and_what_is_inside_it() {
     fs::create_dir_all(sandbox.pickup.join("old")).unwrap();
     fs::write(sandbox.pickup.join("old/f.txt"), "f").unwrap();
     let pickup = sandbox.pickup.to_str().unwrap().to_string();
-    assert_refused(&sandbox, &pickup, "is or contains");
+    assert_refused(&sandbox, &pickup, "this is the pickup folder");
     assert_refused(
         &sandbox,
         sandbox.pickup.join("old/f.txt").to_str().unwrap(),
@@ -271,9 +273,13 @@ fn refuses_a_differently_cased_pickup_name() {
 #[test]
 fn refuses_the_current_folder_and_its_parents() {
     let sandbox = Sandbox::new();
-    assert_refused(&sandbox, ".", "is or contains");
-    assert_refused(&sandbox, "..", "is or contains");
-    assert_refused(&sandbox, sandbox.root.to_str().unwrap(), "is or contains");
+    assert_refused(&sandbox, ".", "this is the current folder");
+    assert_refused(&sandbox, "..", "this folder contains your home folder");
+    assert_refused(
+        &sandbox,
+        sandbox.root.to_str().unwrap(),
+        "this folder contains",
+    );
 }
 
 #[test]
@@ -285,6 +291,7 @@ fn prints_every_refusal() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("one-missing"));
     assert!(stderr(&output).contains("two-missing"));
+    assert!(!stderr(&output).contains("Run:"));
 }
 
 #[test]
@@ -411,7 +418,7 @@ fn a_file_name_with_a_newline_prints_on_one_line() {
     let output = sandbox.put(&["one\ntwo.txt"]);
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(stdout(&output).lines().count(), 2);
+    assert_eq!(stdout(&output).lines().count(), 4);
     assert!(stdout(&output).contains("one\\ntwo.txt"));
 }
 
@@ -537,6 +544,19 @@ fn missing_paths_argument_exits_with_two() {
     let output = sandbox.command().arg("put").output().unwrap();
 
     assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("<PATHS>"));
+    assert!(stderr(&output).ends_with("Nothing was moved.\n"));
+}
+
+#[test]
+fn asking_for_help_is_not_an_error() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.command().args(["put", "--help"]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout(&output).contains("Exit codes:"));
+    assert!(stderr(&output).is_empty());
 }
 
 #[test]
@@ -556,11 +576,18 @@ fn stops_at_the_first_failed_move_and_lists_what_was_not_attempted() {
 
     let errors = stderr(&output);
     let lines: Vec<&str> = errors.lines().collect();
-    assert_eq!(lines.len(), 2, "{errors}");
+    let last = sandbox.work.join("last.txt");
+    assert_eq!(lines.len(), 5, "{errors}");
     assert!(lines[0].starts_with(&format!("Failed: {:?}: ", locked.join("blocked.txt"))));
+    assert_eq!(lines[1], format!("Not attempted: {last:?}"));
+    assert!(lines[2].starts_with("Moved 1 of 3."), "{errors}");
+    assert!(lines[3].contains("Do not delete it another way."));
     assert_eq!(
-        lines[1],
-        format!("Not attempted: {:?}", sandbox.work.join("last.txt"))
+        lines[4],
+        format!(
+            "To continue with the rest, run: slopvac put {}",
+            last.display()
+        )
     );
 
     assert!(sandbox.only_batch().join("files/first.txt").exists());
@@ -584,4 +611,105 @@ fn closed_output_does_not_turn_a_finished_move_into_a_failure() {
 
     assert_eq!(status.code(), Some(0));
     assert!(sandbox.only_batch().join("files/a.txt").exists());
+}
+
+#[test]
+fn a_first_move_that_fails_reports_that_nothing_moved() {
+    let sandbox = Sandbox::new();
+    sandbox.write("locked/blocked.txt", "blocked");
+    let locked = sandbox.work.join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = sandbox.put(&["locked/blocked.txt"]);
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("Nothing was moved."));
+    assert!(!stderr(&output).contains("To continue"));
+    assert!(locked.join("blocked.txt").exists());
+}
+
+#[test]
+fn a_finished_put_says_what_to_tell_the_user() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+    sandbox.write("b.txt", "b");
+
+    let output = sandbox.put(&["a.txt", "b.txt"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Moved 2 of 2. Tell the user"));
+    assert!(stdout(&output).contains("Only the user deletes it."));
+}
+
+#[test]
+fn a_pickup_folder_that_cannot_be_written_moves_nothing() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+    fs::create_dir(&sandbox.pickup).unwrap();
+    fs::set_permissions(&sandbox.pickup, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = sandbox.put(&["a.txt"]);
+
+    fs::set_permissions(&sandbox.pickup, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("Nothing was moved."));
+    assert!(stderr(&output).contains("sandbox"));
+    assert!(sandbox.work.join("a.txt").exists());
+}
+
+#[test]
+fn a_dry_run_shows_the_plan_and_changes_nothing() {
+    let sandbox = Sandbox::new();
+    sandbox.write("dist/a.txt", "a");
+
+    let output = sandbox
+        .command()
+        .args(["put", "--dry-run", "dist"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let printed = stdout(&output);
+    assert!(printed.starts_with("Dry run. Nothing was moved.\n"));
+    assert!(printed.contains(&format!(
+        "{:?} -> \"files/dist\"",
+        sandbox.work.join("dist")
+    )));
+    assert!(printed.ends_with("Run: slopvac put dist\n"));
+    assert!(sandbox.work.join("dist/a.txt").exists());
+    assert!(!sandbox.pickup.exists());
+}
+
+#[test]
+fn a_refused_dry_run_suggests_another_dry_run() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+
+    let output = sandbox
+        .command()
+        .args(["put", "--dry-run", "a.txt", "missing"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).ends_with("Run: slopvac put --dry-run a.txt\n"));
+    assert!(!sandbox.pickup.exists());
+}
+
+#[test]
+fn rm_flags_move_nothing_and_exit_with_two() {
+    let sandbox = Sandbox::new();
+    sandbox.write("dist/a.txt", "a");
+
+    let output = sandbox
+        .command()
+        .args(["put", "-rf", "dist"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).ends_with("Run: slopvac put dist\n"));
+    assert!(sandbox.work.join("dist/a.txt").exists());
+    assert!(!sandbox.pickup.exists());
 }
