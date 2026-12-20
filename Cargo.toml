@@ -11,3 +11,11 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+# Enables the tests that really move files. Meant for disposable CI machines.
+move-tests = []
+
+[[test]]
+name = "put"
+required-features = ["move-tests"]

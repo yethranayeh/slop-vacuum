@@ -22,7 +22,7 @@ fn to_c_string(path: &Path) -> io::Result<CString> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "move-tests"))]
 mod tests {
     use super::*;
     use std::fs;
