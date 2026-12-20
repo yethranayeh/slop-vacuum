@@ -37,6 +37,22 @@ and you would get a batch in `~/SlopVacuum` that you can personally review and d
 
 To put things that _shouldn't_ have been in a sloppy vacuum in the first place, you can look at `MANIFEST.json` for its original path to unsloppify it.
 
+### Codex
+
+Codex can't write to `~/SlopVacuum` by default, so `slopvac put` gets blocked there. Add this to `~/.codex/config.toml` to allow it:
+
+```toml
+default_permissions = "slopvac"
+
+[permissions.slopvac]
+extends = ":workspace"
+
+[permissions.slopvac.filesystem]
+"~/SlopVacuum" = "write"
+```
+
+This keeps the normal workspace sandbox and only adds the pickup folder. It also means Codex _could_ change batches that are already in there. The snippet _kindly asks_ it not to, but the sandbox won't stop it.
+
 ## What it won't do
 
 Slop Vacuum is **not** an agent harness. It is just a tool made with the intention to be used by agents for less _destructive_ cleanup of all their temporary outputs in the file system.
