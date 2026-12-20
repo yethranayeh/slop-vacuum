@@ -1,0 +1,501 @@
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+/// A private HOME, pickup folder and working folder inside one temporary folder.
+struct Sandbox {
+    _guard: TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    pickup: PathBuf,
+    work: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Sandbox {
+        let guard = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(guard.path()).unwrap();
+        let home = root.join("home");
+        let work = root.join("work");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&work).unwrap();
+        Sandbox {
+            pickup: root.join("SlopVacuum"),
+            _guard: guard,
+            root,
+            home,
+            work,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_slopvac"));
+        command
+            .env("HOME", &self.home)
+            .env("SLOPVAC_PICKUP", &self.pickup)
+            .current_dir(&self.work);
+        command
+    }
+
+    fn put(&self, paths: &[&str]) -> Output {
+        // A broken check must never be able to reach a real file.
+        for path in paths {
+            assert!(
+                Path::new(path).is_relative() || Path::new(path).starts_with(&self.root),
+                "{path:?} is outside the test folder"
+            );
+        }
+
+        self.command()
+            .arg("put")
+            .arg("--")
+            .args(paths)
+            .output()
+            .unwrap()
+    }
+
+    fn write(&self, relative: &str, content: &str) -> PathBuf {
+        let path = self.work.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// The batch folders inside a pickup folder, or none when it is missing.
+    fn batches_in(&self, pickup: &Path) -> Vec<PathBuf> {
+        match fs::read_dir(pickup) {
+            Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn only_batch(&self) -> PathBuf {
+        let mut batches = self.batches_in(&self.pickup);
+        assert_eq!(batches.len(), 1, "expected exactly one batch");
+        batches.remove(0)
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o777
+}
+
+#[test]
+fn moves_a_file_a_nested_folder_and_an_item_outside_the_current_folder() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+    sandbox.write("dist-old/sub/deep.txt", "deep");
+    sandbox.write("tmp/shot.png", "png");
+    let other = sandbox.root.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("o.txt"), "outside").unwrap();
+
+    let output = sandbox.put(&[
+        "a.txt",
+        "dist-old",
+        "tmp/shot.png",
+        other.join("o.txt").to_str().unwrap(),
+    ]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let batch = sandbox.only_batch();
+    assert_eq!(fs::read_to_string(batch.join("files/a.txt")).unwrap(), "a");
+    assert_eq!(
+        fs::read_to_string(batch.join("files/dist-old/sub/deep.txt")).unwrap(),
+        "deep"
+    );
+    assert_eq!(
+        fs::read_to_string(batch.join("files/tmp/shot.png")).unwrap(),
+        "png"
+    );
+    let outside = batch
+        .join("outside")
+        .join(other.strip_prefix("/").unwrap())
+        .join("o.txt");
+    assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
+    assert!(!sandbox.work.join("a.txt").exists());
+    assert!(!sandbox.work.join("dist-old").exists());
+    assert!(!other.join("o.txt").exists());
+    let printed = stdout(&output);
+    assert!(printed.contains(&format!("Batch: {batch:?}")));
+    assert!(printed.contains(&format!(
+        "{:?} -> \"files/dist-old\"",
+        sandbox.work.join("dist-old")
+    )));
+}
+
+#[test]
+fn same_file_name_from_different_folders_both_move() {
+    let sandbox = Sandbox::new();
+    sandbox.write("one/same.txt", "one");
+    sandbox.write("two/same.txt", "two");
+
+    let output = sandbox.put(&["one/same.txt", "two/same.txt"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let batch = sandbox.only_batch();
+    assert_eq!(
+        fs::read_to_string(batch.join("files/one/same.txt")).unwrap(),
+        "one"
+    );
+    assert_eq!(
+        fs::read_to_string(batch.join("files/two/same.txt")).unwrap(),
+        "two"
+    );
+}
+
+#[test]
+fn symlink_to_a_folder_moves_as_a_link_and_the_target_is_untouched() {
+    for argument in ["link", "link/"] {
+        let sandbox = Sandbox::new();
+        sandbox.write("target/inner.txt", "inner");
+        symlink("target", sandbox.work.join("link")).unwrap();
+
+        let output = sandbox.put(&[argument]);
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{argument}: {}",
+            stderr(&output)
+        );
+        let moved = sandbox.only_batch().join("files/link");
+        assert!(
+            fs::symlink_metadata(&moved)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&moved).unwrap(), Path::new("target"));
+        assert!(fs::symlink_metadata(sandbox.work.join("link")).is_err());
+        assert_eq!(
+            fs::read_to_string(sandbox.work.join("target/inner.txt")).unwrap(),
+            "inner"
+        );
+    }
+}
+
+#[test]
+fn dangling_symlink_moves() {
+    let sandbox = Sandbox::new();
+    symlink("missing-target", sandbox.work.join("dangling")).unwrap();
+
+    let output = sandbox.put(&["dangling"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let moved = sandbox.only_batch().join("files/dangling");
+    assert!(
+        fs::symlink_metadata(moved)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+/// Runs a put that must be refused next to a valid input, then checks that
+/// the valid input stayed and no batch exists.
+fn assert_refused(sandbox: &Sandbox, refused: &str, fragment: &str) {
+    sandbox.write("valid.txt", "valid");
+    let batches_before = sandbox.batches_in(&sandbox.pickup);
+
+    let output = sandbox.put(&["valid.txt", refused]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{refused}: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(fragment),
+        "{refused}: {}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).is_empty());
+    assert!(sandbox.work.join("valid.txt").exists(), "{refused}");
+    assert_eq!(
+        sandbox.batches_in(&sandbox.pickup),
+        batches_before,
+        "{refused}"
+    );
+}
+
+#[test]
+fn refuses_a_missing_path() {
+    assert_refused(&Sandbox::new(), "nope.txt", "does not exist");
+}
+
+#[test]
+fn refuses_the_home_folder() {
+    let sandbox = Sandbox::new();
+    let home = sandbox.home.to_str().unwrap().to_string();
+    assert_refused(&sandbox, &home, "is or contains");
+}
+
+#[test]
+fn refuses_the_pickup_folder_and_what_is_inside_it() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.pickup.join("old")).unwrap();
+    fs::write(sandbox.pickup.join("old/f.txt"), "f").unwrap();
+    let pickup = sandbox.pickup.to_str().unwrap().to_string();
+    assert_refused(&sandbox, &pickup, "is or contains");
+    assert_refused(
+        &sandbox,
+        sandbox.pickup.join("old/f.txt").to_str().unwrap(),
+        "inside the pickup",
+    );
+}
+
+#[test]
+fn refuses_a_differently_cased_pickup_name() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.pickup.join("old")).unwrap();
+    fs::write(sandbox.pickup.join("old/f.txt"), "f").unwrap();
+    let cased = sandbox.root.join("slopvacuum");
+    assert_refused(&sandbox, cased.to_str().unwrap(), cased.to_str().unwrap());
+    assert_refused(&sandbox, cased.join("old/f.txt").to_str().unwrap(), "f.txt");
+    assert!(sandbox.pickup.join("old/f.txt").exists());
+}
+
+#[test]
+fn refuses_the_current_folder_and_its_parents() {
+    let sandbox = Sandbox::new();
+    assert_refused(&sandbox, ".", "is or contains");
+    assert_refused(&sandbox, "..", "is or contains");
+    assert_refused(&sandbox, sandbox.root.to_str().unwrap(), "is or contains");
+}
+
+#[test]
+fn prints_every_refusal() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.put(&["one-missing", "two-missing"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("one-missing"));
+    assert!(stderr(&output).contains("two-missing"));
+}
+
+#[test]
+fn repeated_inputs_move_once_with_a_note() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+
+    let output = sandbox.put(&["a.txt", "./a.txt"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).contains("given more than once"));
+    assert_eq!(stdout(&output).matches(" -> ").count(), 1);
+    assert_eq!(
+        fs::read_to_string(sandbox.only_batch().join("files/a.txt")).unwrap(),
+        "a"
+    );
+}
+
+#[test]
+fn an_input_inside_another_is_skipped_in_either_order() {
+    for order in [["dir", "dir/file.txt"], ["dir/file.txt", "dir"]] {
+        let sandbox = Sandbox::new();
+        sandbox.write("dir/file.txt", "inner");
+
+        let output = sandbox.put(&order);
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{order:?}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).contains("inside another input"));
+        assert_eq!(stdout(&output).matches(" -> ").count(), 1);
+        let batch = sandbox.only_batch();
+        assert_eq!(
+            fs::read_to_string(batch.join("files/dir/file.txt")).unwrap(),
+            "inner"
+        );
+    }
+}
+
+#[test]
+fn hard_links_to_one_file_both_move() {
+    let sandbox = Sandbox::new();
+    let first = sandbox.write("first.txt", "shared");
+    fs::hard_link(first, sandbox.work.join("second.txt")).unwrap();
+
+    let output = sandbox.put(&["first.txt", "second.txt"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let batch = sandbox.only_batch();
+    assert!(batch.join("files/first.txt").exists());
+    assert!(batch.join("files/second.txt").exists());
+}
+
+#[test]
+fn two_calls_create_two_batches() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+    sandbox.write("b.txt", "b");
+
+    assert_eq!(sandbox.put(&["a.txt"]).status.code(), Some(0));
+    assert_eq!(sandbox.put(&["b.txt"]).status.code(), Some(0));
+
+    assert_eq!(sandbox.batches_in(&sandbox.pickup).len(), 2);
+}
+
+#[test]
+fn created_folders_are_private() {
+    let sandbox = Sandbox::new();
+    let nested_pickup = sandbox.root.join("missing/parent/SlopVacuum");
+    sandbox.write("deep/er/a.txt", "a");
+
+    let output = sandbox
+        .command()
+        .env("SLOPVAC_PICKUP", &nested_pickup)
+        .args(["put", "deep"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let batches = sandbox.batches_in(&nested_pickup);
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    for folder in [
+        &sandbox.root.join("missing"),
+        &sandbox.root.join("missing/parent"),
+        &nested_pickup,
+        batch,
+        &batch.join("files"),
+    ] {
+        assert_eq!(mode_of(folder), 0o700, "{folder:?}");
+    }
+}
+
+#[test]
+fn a_file_name_with_a_newline_prints_on_one_line() {
+    let sandbox = Sandbox::new();
+    sandbox.write("one\ntwo.txt", "x");
+
+    let output = sandbox.put(&["one\ntwo.txt"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output).lines().count(), 2);
+    assert!(stdout(&output).contains("one\\ntwo.txt"));
+}
+
+#[test]
+fn pickup_defaults_to_slop_vacuum_in_home() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+
+    let output = sandbox
+        .command()
+        .env_remove("SLOPVAC_PICKUP")
+        .args(["put", "a.txt"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        sandbox.batches_in(&sandbox.home.join("SlopVacuum")).len(),
+        1
+    );
+}
+
+#[test]
+fn unset_home_without_a_pickup_override_is_an_error() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+
+    let output = sandbox
+        .command()
+        .env_remove("HOME")
+        .env_remove("SLOPVAC_PICKUP")
+        .args(["put", "a.txt"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("HOME"));
+    assert!(sandbox.work.join("a.txt").exists());
+}
+
+#[test]
+fn relative_or_empty_pickup_override_is_an_error() {
+    for value in ["relative/pickup", ""] {
+        let sandbox = Sandbox::new();
+        sandbox.write("a.txt", "a");
+
+        let output = sandbox
+            .command()
+            .env("SLOPVAC_PICKUP", value)
+            .args(["put", "a.txt"])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{value:?}");
+        assert!(stderr(&output).contains("SLOPVAC_PICKUP"));
+        assert!(sandbox.work.join("a.txt").exists());
+        assert!(!sandbox.work.join("relative").exists());
+    }
+}
+
+#[test]
+fn missing_paths_argument_exits_with_two() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.command().arg("put").output().unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn stops_at_the_first_failed_move_and_lists_what_was_not_attempted() {
+    let sandbox = Sandbox::new();
+    sandbox.write("first.txt", "first");
+    sandbox.write("locked/blocked.txt", "blocked");
+    sandbox.write("last.txt", "last");
+    let locked = sandbox.work.join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = sandbox.put(&["first.txt", "locked/blocked.txt", "last.txt"]);
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("files/first.txt"));
+    assert!(stderr(&output).contains("Failed:"));
+    assert!(stderr(&output).contains("blocked.txt"));
+    assert!(stderr(&output).contains("Not attempted:"));
+    assert!(stderr(&output).contains("last.txt"));
+    assert!(sandbox.only_batch().join("files/first.txt").exists());
+    assert!(locked.join("blocked.txt").exists());
+    assert!(sandbox.work.join("last.txt").exists());
+}
+
+#[test]
+fn closed_output_does_not_turn_a_finished_move_into_a_failure() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "a");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    let status = sandbox
+        .command()
+        .args(["put", "a.txt"])
+        .stdout(writer)
+        .status()
+        .unwrap();
+
+    assert_eq!(status.code(), Some(0));
+    assert!(sandbox.only_batch().join("files/a.txt").exists());
+}
